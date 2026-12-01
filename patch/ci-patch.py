@@ -875,6 +875,116 @@ def patch_selection_association(smali_path):
     return True
 
 
+_SMALI_WRITE_OPS = {
+    "const", "const/4", "const/16", "const/high16",
+    "const-wide", "const-wide/16", "const-wide/32", "const-wide/high16",
+    "const-string", "const-string/jumbo", "const-class",
+    "move", "move/from16", "move/16",
+    "move-wide", "move-wide/from16", "move-wide/16",
+    "move-object", "move-object/from16", "move-object/16",
+    "move-result", "move-result-wide", "move-result-object", "move-exception",
+    "new-instance", "new-array", "check-cast", "instance-of", "array-length",
+    "iget", "iget-object", "iget-boolean", "iget-byte", "iget-char",
+    "iget-short", "iget-wide",
+    "sget", "sget-object", "sget-boolean", "sget-byte", "sget-char",
+    "sget-short", "sget-wide",
+    "add-int", "sub-int", "mul-int", "div-int", "rem-int",
+    "and-int", "or-int", "xor-int", "shl-int", "shr-int", "ushr-int",
+    "add-long", "sub-long", "mul-long", "div-long", "rem-long",
+    "int-to-long", "long-to-int", "int-to-float", "int-to-double",
+    "cmp-long", "cmp-int", "cmpg-float", "cmpl-float",
+}
+
+
+def count_param_registers(desc):
+    """计算方法描述符占用的寄存器数（long/double 占 2）。"""
+    index = desc.index("(") + 1
+    count = 0
+    while desc[index] != ")":
+        if desc[index] == "[":
+            while desc[index] == "[":
+                index += 1
+            if desc[index] == "L":
+                index = desc.index(";", index) + 1
+            else:
+                index += 1
+            count += 1
+        elif desc[index] == "L":
+            index = desc.index(";", index) + 1
+            count += 1
+        elif desc[index] in "JD":
+            index += 1
+            count += 2
+        else:
+            index += 1
+            count += 1
+    return count
+
+
+def locate_preedit_range_method(smali):
+    """定位真正执行 preedit 范围更新的 setPreeditRange 重载。
+
+    v1.5.8 起上游把 `SetPreeditRange(II)V` 改成转发壳，真正的
+    InputConnection 判空与 preedit 逻辑移进了私有重载
+    `setPreeditRange(IIJLv6/b;Ljava/lang/Integer;)V`。按声明写死会在下一个
+    版本直接失效，这里改为按方法体特征（含 InputConnection 空值日志）选择
+    唯一实现，方法名与参数列表都不参与匹配。
+    """
+    declarations = []
+    for match in re.finditer(
+        r"^\.method [^\n]*[Pp]reeditRange\([^)]*\)V[^\n]*$",
+        smali,
+        re.MULTILINE,
+    ):
+        start = match.start()
+        end = smali.index(".end method", start) + len(".end method")
+        if '"InputConnection is null"' in smali[start:end]:
+            declarations.append(match.group(0))
+    if len(declarations) != 1:
+        raise ValueError(
+            f"setPreeditRange 实现方法定位失败: 匹配数量 {len(declarations)}"
+        )
+    return declarations[0]
+
+
+def pick_scratch_register(method, insert_pos):
+    """在插入点之后选一个「首用即为写入」的局部寄存器。
+
+    拦截代码需要 move-result/if-eqz 的临时寄存器。写死 v1 在新版本里可能
+    正被方法使用；这里按 `.registers` 减去参数占用得到局部寄存器范围，再从
+    插入点向后扫描，取第一个首次出现就是写目标的局部寄存器（编译器在分支
+    出口通常会立刻重新初始化），覆盖它不会破坏已有值。
+    """
+    declaration = method[: method.index("\n")]
+    desc_match = re.search(r"\([^)]*\)", declaration)
+    total = int(
+        re.search(r"^\s*\.registers\s+(\d+)", method, re.MULTILINE).group(1)
+    )
+    locals_count = total - count_param_registers(desc_match.group(0))
+    if locals_count <= 0:
+        raise ValueError("setPreeditRange 没有可用的局部寄存器")
+
+    seen = set()
+    for line in method[insert_pos:].splitlines():
+        text = line.strip()
+        if not text or text.startswith((".", ":", "#")):
+            continue
+        mnemonic, _, operands = text.partition(" ")
+        parts = [part.strip() for part in operands.split(",") if part.strip()]
+        if parts and re.fullmatch(r"v\d+", parts[0]):
+            index = int(parts[0][1:])
+            if (
+                index < locals_count
+                and index not in seen
+                and mnemonic in _SMALI_WRITE_OPS
+            ):
+                return f"v{index}"
+        for part in parts:
+            if re.fullmatch(r"v\d+", part):
+                seen.add(int(part[1:]))
+    raise ValueError("setPreeditRange 中找不到可安全复用的局部寄存器")
+
+
 def patch_keyboard_preedit_behavior(smali_path):
     """阻止英文标识符在数字/符号切换后重新进入 composing 状态。"""
     print("  修补 KeyboardJni 英文 preedit 范围...")
@@ -911,14 +1021,15 @@ def patch_keyboard_preedit_behavior(smali_path):
         if label is None:
             raise ValueError("SetPreeditRange 空值分支之后找不到标签")
         end = log_pos + label.end()
+        scratch = pick_scratch_register(method, end)
         snippet = (
             f"    invoke-static {{{conn_reg}, p0, p1}}, {ASSOCIATION_PATCH_CLASS}"
             "->suppressAsciiPreeditRange("
             "Landroid/view/inputmethod/InputConnection;II)Z\n"
             "\n"
-            "    move-result v1\n"
+            f"    move-result {scratch}\n"
             "\n"
-            "    if-eqz v1, :patch_ascii_preedit_continue\n"
+            f"    if-eqz {scratch}, :patch_ascii_preedit_continue\n"
             "\n"
             "    return-void\n"
             "\n"
@@ -926,9 +1037,14 @@ def patch_keyboard_preedit_behavior(smali_path):
         )
         return method[:end] + snippet + "\n\n" + method[end:]
 
+    try:
+        preedit_declaration = locate_preedit_range_method(smali)
+    except ValueError as exc:
+        print(f"    ✗ {exc}")
+        return False
     smali = replace_method(
         smali,
-        ".method public static SetPreeditRange(II)V",
+        preedit_declaration,
         insert_preedit_guard,
     )
 
@@ -1057,18 +1173,40 @@ def patch_board_switch_preedit(smali_path):
     return True
 
 
-def find_board_switch_smali(classes_out):
+def resolve_smali_class(dex_out_dirs, relative_path):
+    """在所有反编译产物中定位类，返回实际 smali 路径。
+
+    上游会随版本在 classes*.dex 之间重新分配类（v1.5.8 把 KeyboardView 和
+    areacontrol 整包从 classes.dex 挪到 classes2.dex 以释放主 DEX 的
+    method_ids），因此不能假定目标类一定在 classes.dex。
+    """
+    matches = [
+        Path(out_dir) / relative_path
+        for out_dir in dex_out_dirs.values()
+        if (Path(out_dir) / relative_path).exists()
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise ValueError(f"输入 APK 缺少 {relative_path}")
+    raise ValueError(f"{relative_path} 在多个 DEX 中重复: {matches}")
+
+
+def find_board_switch_smali(dex_out_dirs):
     """定位同时处理数字与符号键盘切换的 InputViewRoot 内部类。"""
-    search_dir = classes_out / SMALI_BOARD_SWITCH_DIR
     matches = []
-    for path in search_dir.glob("InputViewRoot$*.smali"):
-        content = path.read_text(encoding="utf-8")
-        if (
-            "InputBoardType;->kNumber" in content
-            and "InputBoardType;->kSymbol" in content
-            and content.count("->switchKeyboard(I)V") >= 2
-        ):
-            matches.append(path)
+    for out_dir in dex_out_dirs.values():
+        search_dir = Path(out_dir) / SMALI_BOARD_SWITCH_DIR
+        if not search_dir.is_dir():
+            continue
+        for path in search_dir.glob("InputViewRoot$*.smali"):
+            content = path.read_text(encoding="utf-8")
+            if (
+                "InputBoardType;->kNumber" in content
+                and "InputBoardType;->kSymbol" in content
+                and content.count("->switchKeyboard(I)V") >= 2
+            ):
+                matches.append(path)
     if len(matches) != 1:
         print(f"    ✗ 数字/符号键盘切换类匹配数量异常: {len(matches)}")
         return None
@@ -1102,7 +1240,7 @@ def resolve_switch_accessor(dex_out_dirs):
 
 
 def install_english_association_patch(
-    classes_out, helper_classes_out, resource_ids, dex_out_dirs
+    helper_classes_out, resource_ids, dex_out_dirs
 ):
     """复制辅助类并修改设置、UI、光标联想三个入口。"""
     print()
@@ -1124,11 +1262,19 @@ def install_english_association_patch(
         shutil.copy2(source, target_dir / filename)
         print(f"    ✓ 已复制 {filename}")
 
-    settings_path = classes_out / SMALI_SETTINGS_CONFIG
-    keyboard_jni_path = classes_out / SMALI_KEYBOARD_JNI
-    selection_path = classes_out / SMALI_KEYBOARD_SELECTION
-    board_switch_path = find_board_switch_smali(classes_out)
-    fragment_path = classes_out / SMALI_ASSOCIATION_FRAGMENT
+    try:
+        settings_path = resolve_smali_class(dex_out_dirs, SMALI_SETTINGS_CONFIG)
+        keyboard_jni_path = resolve_smali_class(dex_out_dirs, SMALI_KEYBOARD_JNI)
+        selection_path = resolve_smali_class(dex_out_dirs, SMALI_KEYBOARD_SELECTION)
+    except ValueError as exc:
+        print(f"    ✗ {exc}")
+        return False
+    board_switch_path = find_board_switch_smali(dex_out_dirs)
+    try:
+        fragment_path = resolve_smali_class(dex_out_dirs, SMALI_ASSOCIATION_FRAGMENT)
+    except ValueError as exc:
+        print(f"    ✗ {exc}")
+        return False
     if board_switch_path is None:
         return False
     for path in [
@@ -2355,10 +2501,12 @@ def build_apk(input_apk, output_apk, keystore_path, icon_dir=None):
 
     # 5. 打补丁
     print("[5/7] 修改 smali 文件...")
-    smali_path = classes_out / SMALI_KEYBOARD_VIEW
-    if not smali_path.exists():
-        print(f"错误：找不到 {smali_path}")
+    try:
+        smali_path = resolve_smali_class(dex_out_dirs, SMALI_KEYBOARD_VIEW)
+    except ValueError as exc:
+        print(f"错误：{exc}")
         return False
+    print(f"  ✓ KeyboardView 位于 {smali_path.parent.parent.name}")
     if not patch_smali(smali_path):
         return False
 
@@ -2385,7 +2533,7 @@ def build_apk(input_apk, output_apk, keystore_path, icon_dir=None):
             return False
 
     if not install_english_association_patch(
-        classes_out, helper_classes_out, association_resource_ids, dex_out_dirs
+        helper_classes_out, association_resource_ids, dex_out_dirs
     ):
         print("错误：英文单词补全联想补丁安装失败")
         return False
